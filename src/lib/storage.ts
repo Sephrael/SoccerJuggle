@@ -13,13 +13,9 @@ export const DEFAULT_DATA: StoragePayload = {
   version: 1,
   goal: 25,
   entries: [],
+  deletedIds: {},
 };
 
-/**
- * Loads saved juggling data from localStorage.
- * Keeping persistence isolated in this module makes it straightforward to
- * swap in IndexedDB or optional private GitHub repo sync later.
- */
 export function loadData(): StoragePayload {
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
@@ -75,12 +71,103 @@ export function parsePayload(jsonText: string): StoragePayload {
 
   const rawGoal = Number(obj.goal);
   const goal = Number.isFinite(rawGoal) && rawGoal >= 1 ? Math.round(rawGoal) : DEFAULT_DATA.goal;
+  const goalUpdatedAt =
+    typeof obj.goalUpdatedAt === 'string' && !Number.isNaN(Date.parse(obj.goalUpdatedAt))
+      ? obj.goalUpdatedAt
+      : undefined;
+
+  const deletedIds: Record<string, string> = {};
+  if (obj.deletedIds && typeof obj.deletedIds === 'object' && !Array.isArray(obj.deletedIds)) {
+    for (const [k, v] of Object.entries(obj.deletedIds as Record<string, unknown>)) {
+      if (typeof v === 'string' && !Number.isNaN(Date.parse(v))) {
+        deletedIds[k] = v;
+      }
+    }
+  }
 
   return {
     version: 1,
     goal,
+    ...(goalUpdatedAt ? { goalUpdatedAt } : {}),
     entries,
+    deletedIds,
   };
+}
+
+/**
+ * Conflict-free merge between local and remote payloads:
+ * - Unions deletion tombstones so deleted sets stay deleted across devices
+ * - Unions entries by ID, dropping tombstoned entries
+ * - Picks the most recently updated goal value
+ */
+export function mergePayloads(local: StoragePayload, remote: StoragePayload): StoragePayload {
+  const deletedIds: Record<string, string> = {
+    ...(remote.deletedIds ?? {}),
+  };
+
+  for (const [id, ts] of Object.entries(local.deletedIds ?? {})) {
+    if (!deletedIds[id] || Date.parse(ts) > Date.parse(deletedIds[id])) {
+      deletedIds[id] = ts;
+    }
+  }
+
+  const entryMap = new Map<string, JuggleEntry>();
+  for (const entry of [...remote.entries, ...local.entries]) {
+    if (deletedIds[entry.id]) continue;
+    if (!entryMap.has(entry.id)) {
+      entryMap.set(entry.id, entry);
+    }
+  }
+
+  const entries = Array.from(entryMap.values()).sort(
+    (a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)
+  );
+
+  const localGoalTs = local.goalUpdatedAt ? Date.parse(local.goalUpdatedAt) : 0;
+  const remoteGoalTs = remote.goalUpdatedAt ? Date.parse(remote.goalUpdatedAt) : 0;
+  const useRemoteGoal = remoteGoalTs > localGoalTs;
+
+  const goal = useRemoteGoal ? remote.goal : local.goal;
+  const goalUpdatedAt = useRemoteGoal
+    ? remote.goalUpdatedAt
+    : local.goalUpdatedAt ?? remote.goalUpdatedAt;
+
+  return {
+    version: 1,
+    goal,
+    ...(goalUpdatedAt ? { goalUpdatedAt } : {}),
+    entries,
+    deletedIds,
+  };
+}
+
+export function payloadsEqual(a: StoragePayload, b: StoragePayload): boolean {
+  if (a.goal !== b.goal) return false;
+  if ((a.goalUpdatedAt ?? '') !== (b.goalUpdatedAt ?? '')) return false;
+  if (a.entries.length !== b.entries.length) return false;
+
+  for (let i = 0; i < a.entries.length; i += 1) {
+    const x = a.entries[i];
+    const y = b.entries[i];
+    if (
+      x.id !== y.id ||
+      x.count !== y.count ||
+      x.focus !== y.focus ||
+      x.note !== y.note ||
+      x.createdAt !== y.createdAt
+    ) {
+      return false;
+    }
+  }
+
+  const aDel = Object.keys(a.deletedIds ?? {});
+  const bDel = Object.keys(b.deletedIds ?? {});
+  if (aDel.length !== bDel.length) return false;
+  for (const key of aDel) {
+    if ((a.deletedIds ?? {})[key] !== (b.deletedIds ?? {})[key]) return false;
+  }
+
+  return true;
 }
 
 export function downloadBackup(payload: StoragePayload): void {
